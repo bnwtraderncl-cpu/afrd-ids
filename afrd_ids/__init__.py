@@ -2,8 +2,8 @@
 
     from afrd_ids import mint_artifact_id, mint_brief_id
 
-    aid = mint_artifact_id("market_structure")   # MARKET_STRUCTURE-20260905T0130Z
-    bid = mint_brief_id()                        # BRIEF-20260905T0130Z
+    aid = mint_artifact_id("market_structure")   # MARKET_STRUCTURE-20260905T013000Z
+    bid = mint_brief_id()                        # BRIEF-20260905T013000Z
 
     for w in aid.warnings:                       # rule 13: surface these
         print(w)
@@ -21,6 +21,7 @@ from .clock import ClockCheck, check_clock
 from .format import (
     BRIEF_PREFIX,
     ID_RE,
+    LEGACY_STAMP_FORMAT,
     STAMP_FORMAT,
     IdFormatError,
     format_stamp,
@@ -28,7 +29,13 @@ from .format import (
     parse_id,
     parse_stamp,
 )
-from .mint import ArtifactId, OrderingGuardError, mint_artifact_id, mint_brief_id
+from .mint import (
+    ArtifactId,
+    DuplicateIdError,
+    OrderingGuardError,
+    mint_artifact_id,
+    mint_brief_id,
+)
 from .vault import ExistingId, ScanResult, latest_existing_id, scan_vault
 
 __all__ = [
@@ -36,6 +43,7 @@ __all__ = [
     "mint_brief_id",
     "ArtifactId",
     "OrderingGuardError",
+    "DuplicateIdError",
     "IdFormatError",
     "ClockCheck",
     "check_clock",
@@ -48,6 +56,7 @@ __all__ = [
     "format_stamp",
     "normalise_producer",
     "STAMP_FORMAT",
+    "LEGACY_STAMP_FORMAT",
     "ID_RE",
     "BRIEF_PREFIX",
 ]

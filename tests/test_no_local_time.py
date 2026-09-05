@@ -128,16 +128,18 @@ def test_minted_id_is_utc_not_this_hosts_local_clock(empty_vault, tmp_path):
     if local.utcoffset() == timedelta(0):
         pytest.skip("this host's local zone is UTC; the two spellings coincide")
 
+    before = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     minted = mint_artifact_id(
         "market_structure",
         vault_root=empty_vault,
         market_db=tmp_path / "absent.sqlite",
     )
-    utc_now = datetime.now(timezone.utc)
+    after = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     assert minted.startswith("MARKET_STRUCTURE-")
     stamp = minted.split("-", 1)[1]
     # The local-clock-read-as-UTC spelling is the bug. It must not be produced.
-    local_spelling = local.strftime("%Y%m%dT%H%MZ")
-    assert stamp != local_spelling
-    assert stamp == utc_now.strftime("%Y%m%dT%H%MZ")
+    assert stamp != local.strftime("%Y%m%dT%H%M%SZ")
+    # A window rather than an equality: the id is second-precision now, so the
+    # second can legitimately roll over during the call.
+    assert before <= stamp <= after

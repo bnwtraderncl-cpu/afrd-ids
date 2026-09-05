@@ -15,8 +15,10 @@ It catches:
 
   * SUB-GRID DRIFT, directly. A host clock a few seconds or minutes out shows up
     as a large ``residual_seconds`` on an accepted tick estimate. Anything past
-    ~30s can move a minute-precision id to the wrong minute, which is the
-    smallest error that can change an id at all -- hence the default threshold.
+    ~30s is large enough to misorder an id against another artifact produced
+    around the same time -- hence the default threshold. See
+    ``DEFAULT_MAX_SKEW_SECONDS`` for why it is not smaller now that ids carry
+    seconds.
 
   * A CLOCK THAT HAS MOVED BACKWARDS since the last corroborated run: if now is
     earlier than that run's own recorded start, the host clock has lost time
@@ -61,8 +63,16 @@ DEFAULT_MARKET_DB = Path(
     os.environ.get("AFRD_MARKET_DB", r"C:\dev\afrd-data\data\market_data.sqlite")
 )
 
-# 30s is the smallest host-clock error that can put a minute-precision id in the
-# wrong minute, so it is the smallest error that can change an id at all.
+# At minute precision this was "the smallest error that can change an id at
+# all". That is no longer true: ids are second-precision, so ANY skew changes
+# the id. The threshold cannot follow that down, though. Residuals are noisy at
+# the second scale -- the m1-bar method is quantised to the bar open and is
+# structurally up to a minute out -- so a sub-second threshold would warn on
+# every mint and be ignored, which is worse than not warning at all.
+#
+# What 30s means now: an error big enough to MISORDER this id against another
+# artifact produced around the same time, and big enough that a real host clock
+# fault rather than measurement noise is the likely cause.
 DEFAULT_MAX_SKEW_SECONDS = 30.0
 
 # Evidence older than this no longer says anything about the clock right now.

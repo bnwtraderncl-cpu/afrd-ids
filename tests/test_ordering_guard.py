@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from afrd_ids import (
+    DuplicateIdError,
     OrderingGuardError,
     mint_artifact_id,
     mint_brief_id,
@@ -22,7 +23,7 @@ from conftest import write_note
 
 
 def stamp(delta: timedelta) -> str:
-    return (datetime.now(timezone.utc) + delta).strftime("%Y%m%dT%H%MZ")
+    return (datetime.now(timezone.utc) + delta).strftime("%Y%m%dT%H%M%SZ")
 
 
 @pytest.fixture
@@ -118,7 +119,7 @@ def test_guard_passes_against_past_ids(empty_vault, kw):
         artifact_id="PATTERN_DISCOVERY-20260211T1418Z",
     )
     write_note(
-        empty_vault / "afrd" / "briefs" / "b.md", brief_ref="BRIEF-20260904T2230Z"
+        empty_vault / "afrd" / "briefs" / "b.md", brief_ref="BRIEF-20260904T223000Z"
     )
     assert mint_artifact_id("market_structure", **kw).startswith("MARKET_STRUCTURE-")
 
@@ -136,18 +137,64 @@ def test_guard_passes_when_the_vault_does_not_exist(tmp_path):
     assert minted.startswith("MACRO-")
 
 
-def test_an_equal_timestamp_warns_rather_than_raising(empty_vault, kw):
-    """Rule 9 leaves no in-band remedy for a collision, so it is surfaced.
+def _provoke_duplicate(empty_vault, kw, attempts=25):
+    """Plant a note carrying the id THIS second, then mint in the same second.
 
-    A duplicate is an identity problem, not an ordering one: equal ids do not
-    sort wrongly. Auto-suffixing is explicitly forbidden by rule 9.5, and there
-    is no counter to bump, so the only honest move is to mint and say so.
+    A retry loop rather than a faked clock: there is no supported way to hand
+    this package a time, so a test that supplied one would be testing a path
+    that does not exist. Each attempt loses only if the second rolls over
+    between planting and minting, which a handful of attempts makes negligible.
     """
-    same = "MACRO-%s" % datetime.now(timezone.utc).strftime("%Y%m%dT%H%MZ")
-    write_note(empty_vault / "afrd" / "research" / "n.md", artifact_id=same)
-    minted = mint_artifact_id("macro", **kw)
-    assert minted == same
-    assert any("DUPLICATE ID" in w for w in minted.warnings)
+    note = empty_vault / "afrd" / "research" / "n.md"
+    for _ in range(attempts):
+        same = "MACRO-%s" % datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        write_note(note, artifact_id=same)
+        try:
+            mint_artifact_id("macro", **kw)
+        except DuplicateIdError as exc:
+            return same, exc
+    pytest.fail("could not land two mints in the same second in %d attempts" % attempts)
+
+
+def test_an_equal_id_is_a_hard_failure(empty_vault, kw):
+    """A duplicate is an IDENTITY failure and nothing is returned.
+
+    Equal ids do not sort wrongly, so this is not an ordering problem -- it is
+    worse. Two artifacts under one id make `minted_by`, `supersedes` and every
+    citation ambiguous, and no later reader can repair that.
+
+    This used to warn and return the id anyway, because rule 9 leaves no in-band
+    remedy: no counter, and auto-suffixing forbidden. Second precision supplies
+    the remedy the warning was standing in for -- mint again in one second --
+    so the refusal now has somewhere for the producer to go.
+    """
+    same, exc = _provoke_duplicate(empty_vault, kw)
+    assert isinstance(exc, DuplicateIdError)
+    assert exc.candidate == same
+    assert exc.existing.id == same
+
+
+def test_the_duplicate_message_names_both_ids(empty_vault, kw):
+    same, exc = _provoke_duplicate(empty_vault, kw)
+    msg = str(exc)
+    assert msg.count(same) >= 2, "both the candidate and the existing id must appear"
+    assert "identity" in msg.lower()
+    assert "second" in msg.lower(), "the message must state the remedy"
+
+
+def test_a_duplicate_is_caught_by_the_ordering_guard_except(empty_vault, kw):
+    """`DuplicateIdError` subclasses `OrderingGuardError` on purpose: a caller
+    guarding "this id must not be issued" wants one `except`, not two."""
+    note = empty_vault / "afrd" / "research" / "n.md"
+    for _ in range(25):
+        same = "MACRO-%s" % datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        write_note(note, artifact_id=same)
+        try:
+            mint_artifact_id("macro", **kw)
+        except OrderingGuardError as exc:
+            assert isinstance(exc, DuplicateIdError)
+            return
+    pytest.fail("could not land two mints in the same second")
 
 
 # --------------------------------------------------------------------------

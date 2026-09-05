@@ -2,10 +2,33 @@
 
 The format is `frontmatter_schema.md`'s, not one invented here:
 
-    artifact_id: PRODUCER-YYYYMMDDTHHMMZ   (schema, research-note field table)
-    brief_ref:   BRIEF-YYYYMMDDTHHMMZ      (schema rule 9)
+    artifact_id: PRODUCER-YYYYMMDDTHHMMSSZ   (schema, research-note field table)
+    brief_ref:   BRIEF-YYYYMMDDTHHMMSSZ      (schema rule 9)
 
-Minute precision, no seconds, no counter, trailing literal `Z`.
+Second precision, no counter, trailing literal `Z`.
+
+WHY SECOND PRECISION, AND WHY IT IS UNIFORM
+-------------------------------------------
+An id equal to one already in the vault is a hard failure (`mint.py`): two
+artifacts sharing an id makes `minted_by` and every citation ambiguous. A
+refusal needs a remedy, though, or a producer that must mint simply cannot. At
+second precision the remedy is to mint again one second later.
+
+Precision is NOT escalated on collision, and that is worth stating because
+escalation is the obvious-looking design. Ids are compared character by
+character. `20260905T013045Z` and `20260905T0130Z` first differ at index 13,
+which holds `4` against `Z`; `4` (0x34) sorts before `Z` (0x5A), so the SECONDS
+id sorts EARLIER than the minute id of the same minute -- earlier than an id
+naming an earlier instant. A collision is by definition two ids inside one
+minute, so escalating on collision would produce exactly that comparison every
+time it fired. It would introduce the misordering the guard exists to prevent.
+
+Uniform precision has no such case: two ids of one shape sort lexically in the
+order their instants occurred.
+
+Legacy minute-precision ids are still READ (`parse_stamp` below) and taken as
+that minute's `:00`, so the sample notes already in the vault still resolve and
+still order. Nothing new is minted at that precision.
 
 WHY THE CLOCK READ IS HERE AND NOWHERE ELSE
 -------------------------------------------
@@ -27,9 +50,16 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-# Schema: `PRODUCER-YYYYMMDDTHHMMZ`. strftime, not hand-assembled, so the shape
+# Schema: `PRODUCER-YYYYMMDDTHHMMSSZ`. strftime, not hand-assembled, so the shape
 # below and the shape produced cannot drift apart.
-STAMP_FORMAT = "%Y%m%dT%H%MZ"
+STAMP_FORMAT = "%Y%m%dT%H%M%SZ"
+
+# The pre-2026-09-05 minute-precision shape. READ ONLY -- there is no code path
+# that formats one. Ids filed before the precision change still have to resolve
+# and still have to order, and dropping them from the scan would silently lower
+# the high-water mark, which fails in the direction that lets a wrong id
+# through. A minute stamp is taken as that minute's `:00`.
+LEGACY_STAMP_FORMAT = "%Y%m%dT%H%MZ"
 
 # A producer prefix as the schema shows them: uppercase words joined by
 # underscores -- MARKET_STRUCTURE, PATTERN_DISCOVERY, STATISTICIAN, MACRO. A
@@ -37,9 +67,14 @@ STAMP_FORMAT = "%Y%m%dT%H%MZ"
 # one would produce an id that parses back as a different producer.
 PRODUCER_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
-STAMP_RE = re.compile(r"^\d{8}T\d{4}Z$")
+STAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
+LEGACY_STAMP_RE = re.compile(r"^\d{8}T\d{4}Z$")
 
-ID_RE = re.compile(r"^(?P<producer>[A-Z][A-Z0-9_]*)-(?P<stamp>\d{8}T\d{4}Z)$")
+# Accepts both shapes, because this is the READING pattern. Minting goes through
+# `format_stamp`, which can only produce the second-precision one.
+ID_RE = re.compile(
+    r"^(?P<producer>[A-Z][A-Z0-9_]*)-(?P<stamp>\d{8}T(?:\d{6}|\d{4})Z)$"
+)
 
 BRIEF_PREFIX = "BRIEF"
 
@@ -91,7 +126,7 @@ def normalise_producer(producer: str) -> str:
 
 
 def format_stamp(moment: datetime) -> str:
-    """Render an aware UTC datetime as `YYYYMMDDTHHMMZ`.
+    """Render an aware UTC datetime as `YYYYMMDDTHHMMSSZ`.
 
     Refuses a naive datetime and refuses a non-UTC one rather than converting.
     Converting would be the helpful-looking behaviour that hides exactly the bug
@@ -114,18 +149,29 @@ def format_stamp(moment: datetime) -> str:
 
 
 def parse_stamp(stamp: str) -> datetime:
-    """`YYYYMMDDTHHMMZ` -> aware UTC datetime. Raises IdFormatError if it is not."""
-    if not STAMP_RE.match(stamp or ""):
-        raise IdFormatError("%r is not a `YYYYMMDDTHHMMZ` timestamp" % stamp)
-    return datetime.strptime(stamp, STAMP_FORMAT).replace(tzinfo=timezone.utc)
+    """`YYYYMMDDTHHMMSSZ` -> aware UTC datetime. Raises IdFormatError if it is not.
+
+    The legacy minute shape is also accepted and read as that minute's `:00`,
+    which is what it always meant. Refusing it would make every id filed before
+    the precision change invisible to the ordering guard -- and an id the guard
+    cannot see cannot hold the high-water mark.
+    """
+    stamp = stamp or ""
+    if STAMP_RE.match(stamp):
+        fmt = STAMP_FORMAT
+    elif LEGACY_STAMP_RE.match(stamp):
+        fmt = LEGACY_STAMP_FORMAT
+    else:
+        raise IdFormatError("%r is not a `YYYYMMDDTHHMMSSZ` timestamp" % stamp)
+    return datetime.strptime(stamp, fmt).replace(tzinfo=timezone.utc)
 
 
 def parse_id(value: str):
-    """`PRODUCER-YYYYMMDDTHHMMZ` -> (producer, aware UTC datetime), or None.
+    """`PRODUCER-YYYYMMDDTHHMMSSZ` -> (producer, aware UTC datetime), or None.
 
     Returns None rather than raising, because its callers sweep files full of
     strings that are legitimately not ids -- illustrative `EXAMPLE` refs,
-    `HYP-` slugs, literal `PRODUCER-YYYYMMDDTHHMMZ` placeholders in the schema.
+    `HYP-` slugs, literal `PRODUCER-YYYYMMDDTHHMMSSZ` placeholders in the schema.
     """
     if not isinstance(value, str):
         return None

@@ -10,6 +10,8 @@ Only YAML keys that ARE id claims are read. Never prose, never tables.
      conventions registry is a YAML block in the body of `conventions.md`, and
      its `minted_by` is the `artifact_id` of a filed report, so it is a real id
      claim living outside frontmatter.
+  3. Fenced ```yaml blocks in `afrd/system/id_adjustments.md` ONLY -- key `id`.
+     See below.
 
 A grep for id-shaped strings across the whole text would be simpler and would be
 WRONG. `frontmatter_schema.md` rule 13 carries an adjustments table with a "Was"
@@ -19,9 +21,25 @@ takes that retired value as the vault's high-water mark and blocks minting for
 hours against an id no artifact carries. Reading only id-bearing keys excludes
 it by construction rather than by a blocklist that would need maintaining.
 
-The same rule excludes `MARKET_STRUCTURE-20260905T0130Z`, which the schema
-records as "a reading of no clock at all" and which is not the `artifact_id` of
-any filed note. That is deliberate for the same reason.
+THE ADJUSTMENTS REGISTRY: `id` YES, `superseded_id` NO
+------------------------------------------------------
+Reading only id-bearing keys left one gap, which `id_adjustments.md` closes.
+That file records ids adjusted rather than observed, and those are real, current
+id claims: `MARKET_STRUCTURE-20260905T013000Z` is the vault's most recent id and
+no filed note carries it as an `artifact_id`. Nothing checked adjustment records
+before, because nothing read them.
+
+So `id` is read there. `superseded_id` is NOT, and that is the whole point of
+the file's shape: a retired value in it is routinely LATER than the value that
+replaced it -- every -12h correction produces exactly that -- so reading one
+would reintroduce the "Was column" failure above in a new place. Key-based
+reading excludes it by construction. `prior_adjustments` entries carry
+`superseded_id` as well, and are excluded the same way.
+
+`id` is read in that ONE file, by name, rather than in every system file. `id`
+is a generic key, and a future registry using it for something that is not an
+artifact id would silently become an ordering claim. Scoping it to the file
+where `id` means this is exclusion by construction again, not a blocklist.
 
 COST
 ----
@@ -61,7 +79,15 @@ _FRONTMATTER_BYTE_CAP = 8192
 _FRONTMATTER_KEYS = ("artifact_id", "brief_ref")
 _REGISTRY_KEYS = ("minted_by",)
 
-_KEY_LINE = re.compile(r"^\s*(?P<key>[A-Za-z_]+)\s*:\s*(?P<value>\S+)\s*$")
+# The adjustments registry, and the one key in it that holds a CURRENT value.
+# `superseded_id` is deliberately absent -- see the module docstring.
+_ADJUSTMENTS_FILENAME = "id_adjustments.md"
+_ADJUSTMENT_KEYS = ("id",)
+
+# A YAML mapping line, with or without a leading `- ` list marker. The marker
+# matters: a registry entry's first key sits on the `- ` line, so `- id: X` is
+# where the adjustments registry keeps the value that has to be read.
+_KEY_LINE = re.compile(r"^\s*(?:-\s+)?(?P<key>[A-Za-z_]+)\s*:\s*(?P<value>\S+)\s*$")
 _YAML_FENCE = re.compile(r"^\s*```\s*ya?ml\s*$", re.IGNORECASE)
 _ANY_FENCE = re.compile(r"^\s*```")
 
@@ -168,9 +194,11 @@ def scan_vault(vault_root=None) -> ScanResult:
                     read_bytes += len(text)
                     head = text.split("\n---", 1)[0] if text.startswith("---") else ""
                     _ids_from_keys(head, _FRONTMATTER_KEYS, path, found)
+                    block_keys = _REGISTRY_KEYS + _FRONTMATTER_KEYS
+                    if name == _ADJUSTMENTS_FILENAME:
+                        block_keys += _ADJUSTMENT_KEYS
                     for block in _yaml_fence_blocks(text):
-                        _ids_from_keys(block, _REGISTRY_KEYS, path, found)
-                        _ids_from_keys(block, _FRONTMATTER_KEYS, path, found)
+                        _ids_from_keys(block, block_keys, path, found)
                 else:
                     head = _read_frontmatter(path)
                     read_bytes += len(head)

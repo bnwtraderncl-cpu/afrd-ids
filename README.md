@@ -5,8 +5,8 @@ The one place an AFRD `artifact_id` or `brief_ref` is derived.
 ```python
 from afrd_ids import mint_artifact_id, mint_brief_id
 
-aid = mint_artifact_id("market_structure")   # MARKET_STRUCTURE-20260905T0408Z
-bid = mint_brief_id()                        # BRIEF-20260905T0408Z
+aid = mint_artifact_id("market_structure")   # MARKET_STRUCTURE-20260905T040815Z
+bid = mint_brief_id()                        # BRIEF-20260905T040815Z
 
 for w in aid.warnings:                       # rule 13: the producer must surface these
     report.add_finding_note(w)
@@ -44,16 +44,41 @@ converting one, because converting is what made the original bug invisible:
 it produces the right id from the wrong input and leaves nothing to notice.
 `tests/test_no_local_time.py` asserts all of this against the package source.
 
-**The schema's format, not one invented here.** `PRODUCER-YYYYMMDDTHHMMZ` and
-`BRIEF-YYYYMMDDTHHMMZ`, minute precision, no counter, producer prefix uppercased.
-`tests/test_format.py` checks minted ids against a pattern transcribed from the
-schema and against the ids already filed in the vault.
+**The schema's format, not one invented here.** `PRODUCER-YYYYMMDDTHHMMSSZ` and
+`BRIEF-YYYYMMDDTHHMMSSZ`, second precision, no counter, producer prefix
+uppercased. `tests/test_format.py` checks minted ids against a pattern
+transcribed from the schema and against the ids already filed in the vault.
+Legacy minute-precision ids are still *read* — taken as that minute's `:00` — so
+that ids filed before the precision change stay visible to the guard. Nothing
+mints at that precision.
 
 **Ordering guard.** Before returning, the vault is scanned for the most recent
-existing id. If the candidate would sort earlier, `OrderingGuardError` is raised
-with both ids and nothing is returned. Rule 13 forbids the obvious repair, so the
-guard does not nudge the timestamp forward: an adjusted id cannot be told from an
-observed one.
+existing id, and a candidate **equal to or earlier than** it is refused. Nothing
+is returned in either case, and both ids are in the message.
+
+* *Earlier* raises `OrderingGuardError`: it breaks the ordering claim that is the
+  whole reason ids are timestamps.
+* *Equal* raises `DuplicateIdError` (a subclass, so one `except` covers both): it
+  breaks identity, which is worse — two artifacts under one id make `minted_by`
+  and every citation ambiguous.
+
+Rule 13 forbids the obvious repair, so the guard does not nudge the timestamp
+forward: an adjusted id cannot be told from an observed one.
+
+### Why second precision, and why it is uniform
+
+A refusal needs a remedy or it is just a wall — a producer that must mint, cannot
+mint, and cannot wait an hour has nowhere to go. At second precision the remedy
+is to mint again one second later.
+
+Precision is **not** escalated on collision, which is the obvious-looking design
+and is wrong. Ids are compared character by character, and `20260905T013045Z`
+differs from `20260905T0130Z` first at the position holding `4` against `Z`. `4`
+sorts before `Z`, so the seconds id lands **earlier** than the minute id of the
+same minute — earlier than an id naming an earlier instant. A collision is by
+definition two ids inside one minute, so escalating on collision would produce
+exactly that comparison every time it fired, introducing the misordering the
+guard exists to prevent. Uniform precision has no such case.
 
 **Clock cross-check.** The harvester's `runs.offset_evidence` already records,
 per run, this host's UTC measured against the broker's tick stream. That is
@@ -69,6 +94,7 @@ Only YAML keys that **are** id claims:
 |---|---|
 | the leading frontmatter block of every `*.md` in the vault | `artifact_id`, `brief_ref` |
 | fenced ```` ```yaml ```` blocks under `afrd/system/` | `minted_by` (and the two above) |
+| fenced ```` ```yaml ```` blocks in `afrd/system/id_adjustments.md` **only** | `id` |
 
 Never prose, never tables. A text-wide grep for id-shaped strings would be
 simpler and would be **wrong**: rule 13's adjustments table carries a "Was"
@@ -78,9 +104,24 @@ vault today returns exactly that value as the high-water mark and blocks minting
 for hours against an id no artifact carries. Reading only id-bearing keys
 excludes it by construction rather than by a blocklist someone has to maintain.
 
-The same reasoning excludes `MARKET_STRUCTURE-20260905T0130Z`, which the schema
-records as "a reading of no clock at all" and which is not the `artifact_id` of
-any filed note.
+### The adjustments registry: `id` yes, `superseded_id` no
+
+Reading only id-bearing keys left one gap. `afrd/system/id_adjustments.md`
+records ids that were adjusted rather than observed, and those corrected values
+are real, current id claims — `MARKET_STRUCTURE-20260905T013000Z` is the vault's
+most recent id, and no filed note carries it as an `artifact_id`. Nothing checked
+them, because nothing read them. Now `id` is read there.
+
+`superseded_id` is **not**, and that is the whole design of the file. A retired
+value in it is routinely *later* than the value that replaced it — every −12h
+correction produces exactly that shape — so reading one would reintroduce the
+"Was column" failure in a new place. `prior_adjustments` entries carry
+`superseded_id` too, and are excluded the same way.
+
+`id` is read in that one file, by name, rather than in every system file: `id` is
+a generic key, and a future registry using it for something that is not an
+artifact id would silently become an ordering claim.
+`tests/test_adjustments_registry.py` covers both halves.
 
 ### Cost
 
@@ -93,7 +134,7 @@ reading very little instead —
 * whole-file reads are confined to `afrd/system/` — the schema, the standards
   and the registries, a handful of files that do not grow with research output.
 
-Measured: **5 ms** over the vault as it stands (16 notes, 102 KB read, 13 id
+Measured: **5 ms** over the vault as it stands (17 notes, 115 KB read, 17 id
 claims), and **~130 ms** over a synthetic 2 000-note / 40 MB vault, of which
 98 KB is read. Roughly 65 µs per note, dominated by the file open rather than by
 the bytes.
