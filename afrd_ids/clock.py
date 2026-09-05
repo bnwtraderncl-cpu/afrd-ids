@@ -1,0 +1,251 @@
+"""Cross-check the system clock against evidence the harvester already collects.
+
+WHAT THE EVIDENCE IS
+--------------------
+``C:\\dev\\afrd-data\\data\\market_data.sqlite`` has a ``runs`` table whose
+``offset_evidence`` column holds, per harvest run, a JSON record of how the
+broker's server clock was measured against THIS host's UTC. Its ``accepted``
+entries carry ``residual_seconds``: the leftover difference between a broker tick
+timestamp and this host's UTC after the whole server offset has been removed.
+That is an independent time source, already being collected, costing nothing new.
+
+WHAT THIS CAN AND CANNOT CATCH -- read before trusting an "ok"
+--------------------------------------------------------------
+It catches:
+
+  * SUB-GRID DRIFT, directly. A host clock a few seconds or minutes out shows up
+    as a large ``residual_seconds`` on an accepted tick estimate. Anything past
+    ~30s can move a minute-precision id to the wrong minute, which is the
+    smallest error that can change an id at all -- hence the default threshold.
+
+  * A CLOCK THAT HAS MOVED BACKWARDS since the last corroborated run: if now is
+    earlier than that run's own recorded start, the host clock has lost time
+    against an instant the broker feed vouched for.
+
+  * STALENESS. Reported explicitly, because "no recent evidence" is not "clock
+    fine", and reporting it as fine would be the more dangerous of the two.
+
+It does NOT catch a gross host-clock error that was ALREADY in force when the
+last harvest ran. ``detect_offset`` picks the server offset by rounding the
+observed delta to a 15-minute grid, so a whole-hour host error is absorbed into
+the chosen offset and leaves the residuals small. What actually happens in that
+case is that the harvester's own timezone check fails -- the configured IANA rule
+disagrees with the measurement -- and the run ABORTS without writing evidence. So
+a gross host error does not produce misleading evidence; it stops producing
+evidence, and this module surfaces that as staleness rather than as a skew. That
+is why staleness is a warning here and not a footnote.
+
+FAILURE POLICY
+--------------
+Every failure path returns ``status="unavailable"`` and mints anyway. A helper
+that cannot issue an id because a database is busy is worse than the problem it
+solves. The database is opened read-only, with a short busy timeout, and every
+exception is caught -- absent file, absent table, locked, corrupt, empty,
+malformed JSON.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from .format import _now_utc
+
+log = logging.getLogger("afrd_ids")
+
+DEFAULT_MARKET_DB = Path(
+    os.environ.get("AFRD_MARKET_DB", r"C:\dev\afrd-data\data\market_data.sqlite")
+)
+
+# 30s is the smallest host-clock error that can put a minute-precision id in the
+# wrong minute, so it is the smallest error that can change an id at all.
+DEFAULT_MAX_SKEW_SECONDS = 30.0
+
+# Evidence older than this no longer says anything about the clock right now.
+DEFAULT_MAX_EVIDENCE_AGE_SECONDS = 24 * 3600.0
+
+# Reads must not be able to hang a mint behind a harvest's write transaction.
+_BUSY_TIMEOUT_SECONDS = 2.0
+
+STATUS_OK = "ok"
+STATUS_SKEW = "skew"
+STATUS_STALE = "stale"
+STATUS_UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class ClockCheck:
+    """The result of one cross-check. Never raises; carries its own bad news."""
+
+    status: str
+    message: str
+    skew_seconds: float | None = None
+    evidence_age_seconds: float | None = None
+    run_id: int | None = None
+
+    @property
+    def warning(self):
+        """The text the caller MUST surface, or None.
+
+        Schema rule 13: a producer with reason to believe the clock is wrong
+        says so in the report -- in ``finding_note``, or in the body where there
+        is no finding to attach it to -- and does NOT adjust the id.
+        """
+        if self.status in (STATUS_SKEW, STATUS_STALE):
+            return self.message
+        return None
+
+
+def _connect_readonly(path: Path) -> sqlite3.Connection:
+    uri = "file:%s?mode=ro" % Path(path).as_posix()
+    conn = sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT_SECONDS)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _best_residual(evidence: dict):
+    """The freshest accepted tick observation's residual, in seconds.
+
+    ``accepted`` may hold several instruments and two methods. The tick method is
+    the direct host-vs-broker comparison; the M1-bar method is quantised to the
+    bar open and carries a structural offset of up to a minute, so it would
+    manufacture a skew that is not there. Among accepted tick estimates the one
+    CLOSEST TO ZERO is the freshest read -- a stale quote can only understate the
+    server clock, so the others are biased low and this one is not.
+    """
+    residuals = [
+        float(e["residual_seconds"])
+        for e in evidence.get("accepted") or []
+        if e.get("method") == "tick_vs_utc" and e.get("residual_seconds") is not None
+    ]
+    if not residuals:
+        return None
+    return min(residuals, key=abs)
+
+
+def check_clock(
+    market_db=None,
+    max_skew_seconds: float = DEFAULT_MAX_SKEW_SECONDS,
+    max_evidence_age_seconds: float = DEFAULT_MAX_EVIDENCE_AGE_SECONDS,
+) -> ClockCheck:
+    """Compare the system clock against the newest harvest offset evidence.
+
+    Never raises. Returns a ``ClockCheck`` whose ``warning`` is the text the
+    caller must surface, or None.
+    """
+    path = Path(market_db) if market_db is not None else DEFAULT_MARKET_DB
+    now = _now_utc().timestamp()
+
+    try:
+        if not path.is_file():
+            return ClockCheck(
+                STATUS_UNAVAILABLE,
+                "no clock cross-check: %s does not exist. The id was minted from "
+                "the system clock uncorroborated." % path,
+            )
+        conn = _connect_readonly(path)
+        try:
+            row = conn.execute(
+                "SELECT run_id, started_utc, finished_utc, offset_evidence "
+                "FROM runs WHERE offset_evidence IS NOT NULL "
+                "ORDER BY run_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:  # absent table, locked, corrupt, permissions
+        return ClockCheck(
+            STATUS_UNAVAILABLE,
+            "no clock cross-check: %s could not be read (%s: %s). The id was "
+            "minted from the system clock uncorroborated."
+            % (path, type(exc).__name__, exc),
+        )
+
+    if row is None:
+        return ClockCheck(
+            STATUS_UNAVAILABLE,
+            "no clock cross-check: %s holds no harvest run carrying "
+            "offset_evidence. The id was minted from the system clock "
+            "uncorroborated." % path,
+        )
+
+    run_id = row["run_id"]
+    observed_at = row["finished_utc"] or row["started_utc"]
+
+    try:
+        evidence = json.loads(row["offset_evidence"])
+        residual = _best_residual(evidence)
+    except Exception as exc:
+        return ClockCheck(
+            STATUS_UNAVAILABLE,
+            "no clock cross-check: offset_evidence on run %s is not readable "
+            "(%s: %s)." % (run_id, type(exc).__name__, exc),
+            run_id=run_id,
+        )
+
+    age = (now - observed_at) if observed_at is not None else None
+
+    # A clock that has gone BACKWARDS past an instant the broker feed vouched
+    # for. Checked before skew: this is a statement about the clock NOW, whereas
+    # the residual is a statement about the clock at harvest time.
+    if age is not None and age < 0:
+        return ClockCheck(
+            STATUS_SKEW,
+            "SYSTEM CLOCK SUSPECT: now reads %.0fs EARLIER than the start of "
+            "harvest run %s, whose time was corroborated against the broker tick "
+            "stream. The clock has moved backwards. Rule 13: the id was minted "
+            "from the clock as read and NOT adjusted -- say so in the report."
+            % (-age, run_id),
+            skew_seconds=residual,
+            evidence_age_seconds=age,
+            run_id=run_id,
+        )
+
+    if residual is None:
+        return ClockCheck(
+            STATUS_UNAVAILABLE,
+            "no clock cross-check: harvest run %s recorded no accepted "
+            "tick_vs_utc estimate to compare against." % run_id,
+            evidence_age_seconds=age,
+            run_id=run_id,
+        )
+
+    if abs(residual) > max_skew_seconds:
+        return ClockCheck(
+            STATUS_SKEW,
+            "SYSTEM CLOCK SUSPECT: harvest run %s measured this host's UTC as "
+            "%.1fs from the broker tick stream (threshold %.0fs). Rule 13: the id "
+            "was minted from the clock as read and NOT adjusted -- state the "
+            "observation and the doubt in the report."
+            % (run_id, residual, max_skew_seconds),
+            skew_seconds=residual,
+            evidence_age_seconds=age,
+            run_id=run_id,
+        )
+
+    if age is not None and age > max_evidence_age_seconds:
+        return ClockCheck(
+            STATUS_STALE,
+            "clock cross-check is STALE: the newest corroborated harvest run (%s) "
+            "is %.1f hours old, past the %.1f hour limit. A grossly wrong host "
+            "clock makes a harvest ABORT rather than record bad evidence, so an "
+            "absence of recent evidence is itself weak evidence against the "
+            "clock. The id was minted from the clock as read."
+            % (run_id, age / 3600.0, max_evidence_age_seconds / 3600.0),
+            skew_seconds=residual,
+            evidence_age_seconds=age,
+            run_id=run_id,
+        )
+
+    return ClockCheck(
+        STATUS_OK,
+        "clock corroborated: harvest run %s measured this host's UTC within "
+        "%.1fs of the broker tick stream, %.1f hours ago."
+        % (run_id, residual, (age or 0) / 3600.0),
+        skew_seconds=residual,
+        evidence_age_seconds=age,
+        run_id=run_id,
+    )
