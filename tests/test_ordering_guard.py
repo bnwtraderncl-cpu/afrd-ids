@@ -86,6 +86,34 @@ def test_guard_fires_on_a_registry_minted_by(empty_vault, kw):
     assert exc.value.existing.key == "minted_by"
 
 
+def test_guard_fires_on_an_artifact_id_with_a_trailing_comment(empty_vault, kw):
+    """Plan notes annotate the id in place; the comment must not hide the claim."""
+    ahead = "PATTERN_DISCOVERY-%s" % stamp(timedelta(hours=2))
+    note = empty_vault / "afrd" / "discoveries" / "run-1-plan.md"
+    note.parent.mkdir(parents=True)
+    note.write_text(
+        "---\n"
+        "type: plan\n"
+        "artifact_id: %s   # minted by the helper at commit (schema rule 13); "
+        "clock warning below\n"
+        "---\n\nbody\n" % ahead,
+        encoding="utf-8",
+    )
+    assert scan_vault(empty_vault).latest.id == ahead
+    with pytest.raises(OrderingGuardError) as exc:
+        mint_artifact_id("pattern_discovery", **kw)
+    assert exc.value.existing.id == ahead
+
+
+def test_a_hash_without_preceding_space_is_not_a_comment(empty_vault):
+    """YAML starts a comment only at ` #`; `X#y` is one value, and not an id."""
+    write_note(
+        empty_vault / "afrd" / "research" / "n.md",
+        artifact_id="MACRO-20260828T135200Z#draft",
+    )
+    assert scan_vault(empty_vault).latest is None
+
+
 def test_the_guard_message_names_both_ids_and_forbids_adjusting(empty_vault, kw):
     ahead = "MACRO-%s" % stamp(timedelta(hours=1))
     write_note(empty_vault / "afrd" / "research" / "n.md", artifact_id=ahead)

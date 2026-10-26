@@ -86,8 +86,13 @@ _ADJUSTMENT_KEYS = ("id",)
 
 # A YAML mapping line, with or without a leading `- ` list marker. The marker
 # matters: a registry entry's first key sits on the `- ` line, so `- id: X` is
-# where the adjustments registry keeps the value that has to be read.
-_KEY_LINE = re.compile(r"^\s*(?:-\s+)?(?P<key>[A-Za-z_]+)\s*:\s*(?P<value>\S+)\s*$")
+# where the adjustments registry keeps the value that has to be read. A trailing
+# YAML comment is allowed: plan notes write `artifact_id: X   # minted by ...`.
+# YAML only starts a comment at a `#` preceded by whitespace, so `X#y` stays one
+# value (and fails `parse_id`) rather than being cut down to `X`.
+_KEY_LINE = re.compile(
+    r"^\s*(?:-\s+)?(?P<key>[A-Za-z_]+)\s*:\s*(?P<value>\S+)(?:\s+#.*)?\s*$"
+)
 _YAML_FENCE = re.compile(r"^\s*```\s*ya?ml\s*$", re.IGNORECASE)
 _ANY_FENCE = re.compile(r"^\s*```")
 
