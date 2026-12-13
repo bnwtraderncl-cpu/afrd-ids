@@ -146,6 +146,32 @@ It catches sub-grid drift (a large `residual_seconds` on an accepted
 broker feed vouched for, and **staleness** — reported explicitly, because "no
 recent evidence" is not "clock fine".
 
+**Staleness means a missed expected run, not an age.** afrd-scout fires the
+top-ups that write the evidence on a schedule, and nothing between Friday's NY
+close and Sunday's pre_open, so a fixed age limit (24 hours, until 2026-12-13)
+warned every weekend (vault decision #167). The check is now stale only when no
+evidence-bearing run has landed since the newest expected top-up whose latest
+fire time plus a 2-hour grace has passed. Any run carrying `offset_evidence`
+counts, whatever its status: this is a clock check, not a harvester health check.
+
+The expected runs are Scout's fire times (`afrd-scout\sessions.py`) in UTC, each
+widened to hold both daylight-saving states so that no zone conversion enters
+this package:
+
+| Scout report | Fires (local) | UTC window | Days (UTC) |
+|---|---|---|---|
+| session_asia | 08:05 London | 07:05–08:05 | Mon–Fri |
+| session_london | 18:05 London | 17:05–18:05 | Mon–Fri |
+| session_ny, eod | 17:05, 17:10 New York | 21:05–22:10 | Mon–Fri |
+| pre_open | 08:30 Tokyo (no DST) | 23:30 | Sun–Thu |
+
+The table is a copy. `tests/test_clock_schedule.py` fails if it no longer
+matches `sessions.py`, and fails — never skips — if `sessions.py` cannot be
+found or run. Holidays are not read from anywhere: Scout fires on weekday
+holidays, so one warns only if the harvester records no evidence that day, a
+known false alarm. The price of the weekend fix: a clock fault that begins after
+Friday's last run surfaces at Monday 01:30 UTC, not 24 hours after that run.
+
 It does **not** catch a gross host-clock error that was already in force when the
 last harvest ran: `detect_offset` rounds the observed delta to a 15-minute grid,
 so a whole-hour host error is absorbed into the chosen offset and leaves the
@@ -166,6 +192,8 @@ C:\dev\vault\           notes. read-only from here.
 C:\dev\afrd-data\       the MT5 harvester. its sqlite is read-only from here,
                         through the storage contract in its own db.py docstring.
 C:\dev\afrd-ids\        this.
+C:\dev\afrd-scout\      the scheduler. its sessions.py is read by one test, and
+                        by nothing at run time.
 ```
 
 This package writes to neither. Paths default to those above and are overridable
@@ -180,3 +208,6 @@ python -m pytest tests -q
 ```
 
 Requires `pytest`. No other dependency; standard library only.
+`test_clock_schedule.py` also needs `C:\dev\afrd-scout\sessions.py` (or
+`AFRD_SCOUT_SESSIONS` pointing at it) and IANA timezone data in the Python that
+runs the tests. Without either it fails, by design.
